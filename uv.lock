@@ -2060,7 +2060,7 @@ provides-extras = ["cache", "cache-sqlite", "cache-redis", "playwright", "test",
 
 [[package]]
 name = "wxpath"
-version = "0.9.1"
+version = "0.9.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
@@ -2068,9 +2068,9 @@ dependencies = [
     { name = "lxml" },
     { name = "tqdm" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/78/4f/32fca1532aef515f2fd104e62e8d2c1d4df5da0195860c769a3f923f0f57/wxpath-0.9.1.tar.gz", hash = "sha256:a7b422a28c5f5af494926dfde2bd38ceb492854c52eddf87c67ae5e0eaaf87f2", size = 95834, upload-time = "2026-12-20T08:11:06.93Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/f8/f0/2893a424ad581cd8783a284bb7252c08eff43fffb0c75d85af279e402ff5/wxpath-0.9.2.tar.gz", hash = "sha256:5e10246dda22ebb8c1d3ce547b9e8a51be9bf04b2c5121d6126bc88caf39ae61", size = 95877, upload-time = "2026-12-20T08:46:26.946Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/34/04/0cf788a5369dfb29589291e8430368116b45c94ab648cc98d51eb7343311/wxpath-0.9.1-py3-none-any.whl", hash = "sha256:960cfe002ae06b7941bc7e38333e1c1b481e046b44a490fa5747b3604dcfa6aa", size = 98473, upload-time = "2026-12-20T08:11:05.931Z" },
+    { url = "https://files.pythonhosted.org/packages/a6/f0/0df2b6dd5481ddb32fe2414a1d5d32269dac3a5916b5a38c99f07677ad9a/wxpath-0.9.2-py3-none-any.whl", hash = "sha256:0cafe3ccfca444bdc222b53497412249afb469aada43b3177802bcf29b716c70", size = 98507, upload-time = "2026-12-20T08:46:25.607Z" },
 ]
 
 [[package]]
