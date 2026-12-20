@@ -23,14 +23,17 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install dependencies
-        run: uv sync --extra test --extra dev
+      - name: Install dependencies from PyPI
+        run: uv sync --locked --extra test --extra dev --extra playwright
+
+      - name: Install Chromium
+        run: uv run --no-sync python -m playwright install --with-deps chromium
 
       - name: Ruff check
-        run: uv run ruff check src tests examples
+        run: uv run --no-sync ruff check src tests examples
 
       - name: Ruff format
-        run: uv run ruff format --check src tests examples
+        run: uv run --no-sync ruff format --check src tests examples
 
       - name: Pytest
-        run: uv run pytest
+        run: uv run --no-sync python -m pytest
