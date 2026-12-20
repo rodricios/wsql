@@ -27,9 +27,8 @@ jobs:
       - name: Install wxpath candidate for the pagination PR
         if: github.event_name == 'pull_request' && github.event.pull_request.number == 1
         run: |
-          uv venv
           uv pip install -e '.[test,dev,playwright]' \
-            'wxpath @ git+https://github.com/rodricios/wxpath.git@4ab0668d3a6ca6411fc02c5231e6f883dd76d788'
+            'wxpath @ git+https://github.com/rodricios/wxpath.git@4b2d46499d9c09edaa239eb83c30b1b0dcd369e2'
 
       - name: Install dependencies from PyPI
         if: github.event_name != 'pull_request' || github.event.pull_request.number != 1
