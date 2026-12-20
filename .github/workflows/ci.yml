@@ -23,14 +23,26 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install dependencies
-        run: uv sync --extra test --extra dev
+      # Remove this override once wxpath 0.7.0 is available on PyPI.
+      - name: Install wxpath candidate for the pagination PR
+        if: github.event_name == 'pull_request' && github.event.pull_request.number == 1
+        run: |
+          uv venv
+          uv pip install -e '.[test,dev,playwright]' \
+            'wxpath @ git+https://github.com/rodricios/wxpath.git@4ab0668d3a6ca6411fc02c5231e6f883dd76d788'
+
+      - name: Install dependencies from PyPI
+        if: github.event_name != 'pull_request' || github.event.pull_request.number != 1
+        run: uv sync --extra test --extra dev --extra playwright
+
+      - name: Install Chromium
+        run: uv run --no-sync python -m playwright install --with-deps chromium
 
       - name: Ruff check
-        run: uv run ruff check src tests examples
+        run: uv run --no-sync ruff check src tests examples
 
       - name: Ruff format
-        run: uv run ruff format --check src tests examples
+        run: uv run --no-sync ruff format --check src tests examples
 
       - name: Pytest
-        run: uv run pytest
+        run: uv run --no-sync python -m pytest

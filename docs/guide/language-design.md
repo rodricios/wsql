@@ -22,7 +22,10 @@ FROM https://example.com/results
 `CLICK` and must be positive. `FOLLOW` and `CLICK` cannot be combined in one
 `FROM` clause. The crawler stops early when the control is absent or disabled,
 or when a click leaves the page unchanged. The executor streams rows from
-each page in order.
+each page in order. If a click leads to an HTTP error, pagination stops and
+previously emitted rows remain available. With `yield_errors=True`, the
+executor also returns the failed page's URL and status in an error dictionary.
+
 `CLICK` inside a URL-producing `FROM (SELECT ...)` subquery is unsupported.
 
 WSQL transpiles this form to wxpath's `//wx:paginate(...)` segment. Install
