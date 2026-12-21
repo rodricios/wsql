@@ -1,68 +1,28 @@
-"""WSQL Executor - Orchestrates query execution over wxpath engine.
-
-This module provides a thin orchestration layer that coordinates
-execution across CTEs and the main query:
-
-    **Simple Mode** (no JOINs):
-        Execute CTEs in parallel, then execute the main query.
-        CTE results are not used by the main query.
-
-    **Horizontal Mode** (with JOINs):
-        JOINs execute **horizontally**: each CTE row produces a main
-        query fetch. CTE results stream into main query URL templates.
-
-        For ``INNER JOIN``: each CTE row becomes a URL, all URLs are
-        fetched, and results are merged with CTE data.
-
-The key mental model:
-    - **No JOIN** -> CTE and main query are independent (vertical)
-    - **With JOIN** -> CTE feeds main query (horizontal, data flows right ->)
-
-Example
-~~~~~~~
-
-    >>> from wsql import wsql_execute
-    >>>
-    >>> query = '''
-    ... WITH authors AS (
-    ...     SELECT //h3/text() AS name
-    ...     FROM https://quotes.toscrape.com DEPTH 1
-    ... )
-    ... SELECT //p/text() AS wiki_text, authors.name
-    ... FROM https://en.wikipedia.org/wiki/{authors.name}
-    ... DEPTH 1
-    ... INNER JOIN authors ON authors.name
-    ... '''
-    >>>
-    >>> results = wsql_execute(query)
-    >>> # Each CTE row produces a main query fetch (horizontal execution)
-"""
+"""Execute the dependencies of a WSQL query with isolated wxpath engines."""
 
 from __future__ import annotations
 
 import asyncio
-import copy
-from collections import defaultdict, deque
+from collections import defaultdict
+from collections.abc import Iterator
+from contextlib import aclosing
+from graphlib import TopologicalSorter
 from typing import Any, AsyncGenerator
 
-from wxpath.core.parser import Segments
 from wxpath.core.runtime.engine import WXPathEngine
 from wxpath.http.client import crawler as crawler_module
 
 from wsql.core.models import (
-    CTE,
+    _CTE_REF_FROM_URL_RE,
     FromClause,
-    UrlCrawlWithProjection,
     WSQLProgram,
     WSQLQuery,
 )
 from wsql.core.parser import (
     _build_dependencies,
-    _iter_root_nodes,
     _transpile_query,
+    _validate_references,
     parse,
-    transpile,
-    transpile_cte,
 )
 from wsql.util.logging import get_logger
 from wsql.util.rows import row_to_dict
@@ -133,11 +93,8 @@ def _validate_click_requires_playwright(
 class WSQLExecutor:
     """High-level executor for WSQL programs.
 
-    Execution strategy is determined by the presence of JOINs:
-
-        **No JOINs**: Execute CTEs in parallel, then main query.
-        **With JOINs**: Execute horizontally - each CTE row produces
-            a main query fetch.
+    Only CTEs reachable from the main query run. Each level shares
+    the configured request limits across all of its crawlers.
 
     All HTTP fetching is delegated to the wxpath engine.
 
@@ -194,6 +151,8 @@ class WSQLExecutor:
             if isinstance(default_crawler_name, str) and default_crawler_name.strip()
             else None
         )
+        if concurrency < 1 or per_host < 1:
+            raise ValueError('concurrency and per_host must be positive')
         self._concurrency = concurrency
         self._per_host = per_host
         self._respect_robots = respect_robots
@@ -229,10 +188,6 @@ class WSQLExecutor:
         resolved_crawler_name = self._resolve_crawler_name(crawler_name)
         if from_clause is not None:
             _validate_click_requires_playwright(from_clause, resolved_crawler_name)
-        # Materialize an aiohttp crawler when download_delay is set so throttle
-        # policy cannot silently fall back to wxpath AutoThrottler defaults.
-        if resolved_crawler_name is None and self._download_delay is not None:
-            resolved_crawler_name = 'aiohttp'
         crawler = self._create_crawler(resolved_crawler_name)
         log.debug('Creating WXPathEngine with crawler %s', crawler)
 
@@ -243,11 +198,8 @@ class WSQLExecutor:
             respect_robots=self._respect_robots,
         )
 
-    def _create_crawler(self, crawler_name: str | None = None) -> Any | None:
-        """Create a crawler instance or defer to engine defaults."""
-        if crawler_name is None:
-            return None
-
+    def _create_crawler(self, crawler_name: str | None = None) -> Any:
+        """Apply executor settings to both default and named crawlers."""
         crawler_class = _get_crawler_class(crawler_name)
         crawler_kwargs: dict[str, Any] = {
             'concurrency': self._concurrency,
@@ -278,7 +230,7 @@ class WSQLExecutor:
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Execute a WSQL query and yield result dictionaries.
 
-        Parses the source and selects execution strategy based on JOINs.
+        Resolve JOIN and URL dependencies before making any requests.
 
         Args:
             source: WSQL source string or pre-parsed ``WSQLProgram``.
@@ -289,239 +241,100 @@ class WSQLExecutor:
             Result dictionaries from ``SELECT`` column evaluation.
         """
         log.info('Executing WSQL query %s', source)
-        program = parse(source) if isinstance(source, str) else source
-        yield_errors = yield_errors if yield_errors is not None else self.yield_errors
-
-        if program.has_joins():
-            # Horizontal execution: CTE rows -> main query fetches
-            log.info('Executing with JOINs (horizontal mode)')
-            async for result in self._execute_horizontal(program, progress, yield_errors):
-                yield result
+        if isinstance(source, str):
+            program = parse(source)
         else:
-            # Simple execution: CTEs and main query are independent
-            log.info('Executing without JOINs (simple mode)')
-            async for result in self._execute_simple(program, progress, yield_errors):
-                yield result
+            program = source
+            _validate_references(program)
+        if yield_errors is None:
+            yield_errors = self.yield_errors
 
-    async def _execute_simple(
-        self,
-        program: WSQLProgram,
-        progress: bool,
-        yield_errors: bool,
-    ) -> AsyncGenerator[dict[str, Any], None]:
-        """Execute CTEs and main query independently (no JOINs).
+        dependencies, _ = _build_dependencies(program)
+        main = program.main_query.alias
+        required = _collect_required_queries(dependencies, main)
+        queries = {q.alias: q for q in program.get_all_queries() if q.alias in required}
+        plan = TopologicalSorter({name: dependencies[name] for name in queries})
+        plan.prepare()
 
-        CTEs execute in parallel, then the main query runs.
-        CTE results are not used by the main query.
-        """
-        # Execute CTEs in parallel (if any)
-        if program.ctes:
-            log.debug(f'Executing {len(program.ctes)} CTE(s) in parallel')
-            cte_tasks = []
-            for cte in program.ctes:
-                task = asyncio.create_task(self._collect_cte(cte, progress, yield_errors))
-                cte_tasks.append((cte.name, task))
+        contexts: dict[str, list[Context]] = defaultdict(list)
+        global_slots = asyncio.Semaphore(self._concurrency)
+        host_slots = defaultdict(lambda: asyncio.Semaphore(self._per_host))
+        pending = asyncio.Queue(maxsize=self._concurrency)
 
-            for cte_name, task in cte_tasks:
-                rows = await task
-                log.debug(f'CTE {cte_name} completed: {len(rows)} rows')
+        async def run(job: CrawlJob) -> None:
+            query, url, inputs = job
+            fc = query.from_clause
+            segments = _transpile_query(query)
+            columns = [col for col in query.select if col.is_cte_ref]
+            if url is not None:
+                segments[0].args[0].value = url
+                segments[0].projection_metadata.projected_values = _values(fc, inputs[0])
 
-        # Execute main query
-        log.debug('Executing main query %s', program)
-        segments = transpile(program)
-        max_depth = _get_effective_max_depth(program.main_query)
-        crawler_name = program.main_query.from_clause.crawler_name
-        engine = self._create_engine(crawler_name, program.main_query.from_clause)
-        log.debug('Executing main query2 %s %s', segments, max_depth)
-        async for output in _iter_engine_rows(
-            engine.run(
-                expression=segments,
-                max_depth=max_depth,
+            engine = self._create_engine(fc.crawler_name, fc)
+            # wxpath keeps request limits on each crawler. Share only the
+            # permits so FOLLOW requests also count against this program.
+            if isinstance(engine, WXPathEngine) and len(required) > 1:
+                engine.crawler._sem_global = global_slots
+                engine.crawler._sem_host = host_slots
+            outputs = engine.run(
+                segments,
+                _get_effective_max_depth(query),
                 progress=progress,
                 yield_errors=yield_errors,
-            ),
-            yield_errors=yield_errors,
-        ):
-            yield output
+            )
+            async with aclosing(outputs):
+                async for output in outputs:
+                    if isinstance(output, dict) and output.get('__type__') == 'error':
+                        if yield_errors:
+                            await pending.put(output)
+                        continue
+                    row = row_to_dict(output)
+                    if row is None:
+                        continue
+                    for context in inputs:
+                        merged = dict(row)
+                        for col in columns:
+                            merged[col.alias] = context[col.cte_name].get(col.cte_field)
+                        if query.alias == main:
+                            await pending.put(merged)
+                        else:
+                            contexts[query.alias].append({**context, query.alias: merged})
 
-    async def _execute_horizontal(
-        self,
-        program: WSQLProgram,
-        progress: bool,
-        yield_errors: bool,
-    ) -> AsyncGenerator[dict[str, Any], None]:
-        """Execute JOIN pipelines using a level-by-level dependency DAG.
-
-        The executor computes a topological level order across queries and
-        propagates row contexts through the graph:
-
-        - Root queries (no dependencies) execute first.
-        - Dependent queries execute only when provider rows exist in context.
-        - ``main`` executes after its dependencies and yields final rows.
-
-        Per-context query executions are run concurrently with bounded
-        concurrency via ``asyncio.Semaphore``.
-        """
-        ctx = ExecutionContext(program)
-        ctx._build_execution_context()
-
-        # CTE-referenced columns each dependent query needs
-        cte_cols_by_query: dict[str, list[tuple[str, str, str]]] = {}
-        for query in program.get_all_queries():
-            cte_cols = [
-                (col.cte_field, col.alias, col.cte_name) for col in query.select if col.is_cte_ref
-            ]
-            if cte_cols:
-                cte_cols_by_query[query.alias] = cte_cols
-
-        required = _collect_required_queries(
-            dependencies=ctx.dependencies,
-            sink=program.main_query.alias,
-        )
-        query_by_name: dict[str, WSQLQuery] = {
-            query.alias: query for query in program.get_all_queries() if query.alias in required
-        }
-
-        levels: list[list[str]] = [
-            [name for name in level if name in required] for level in ctx.levels
-        ]
-
-        contexts_by_query: dict[str, list[dict[str, dict]]] = defaultdict(list)
-        sem = asyncio.Semaphore(self._concurrency)
-        pending: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
-        active_tasks = 0
-        done_message = object()
-
-        async def run_query_for_context(
-            query_name: str,
-            input_context: dict[str, dict],
-        ) -> None:
-            """Run one query for one input context and stream messages.
-
-            Args:
-                query_name: Query alias to execute.
-                input_context: Context rows from provider queries.
-            """
+        async def worker(jobs: Iterator[CrawlJob]) -> None:
             try:
-                async with sem:
-                    query = query_by_name[query_name]
-                    crawler_name = query.from_clause.crawler_name
-                    segments = copy.deepcopy(ctx.query_name_to_segments[query_name])
-                    _project_cte_context_values(segments, input_context)
-
-                    max_depth = _get_effective_max_depth(query)
-                    engine = self._create_engine(crawler_name, query.from_clause)
-                    async for output in _iter_engine_rows(
-                        engine.run(
-                            segments,
-                            max_depth,
-                            progress=False,
-                            yield_errors=yield_errors,
-                        ),
-                        yield_errors=yield_errors,
-                    ):
-                        row = output
-                        if row.get('__type__') == 'error':
-                            await pending.put(('error', row))
-                            continue
-
-                        merged = _merge_projected_columns(
-                            row=row,
-                            query_name=query_name,
-                            context=input_context,
-                            cte_cols_by_query=cte_cols_by_query,
-                        )
-                        out_context = dict(input_context)
-                        out_context[query_name] = merged
-                        await pending.put(('row', (query_name, out_context, merged)))
+                for job in jobs:
+                    await run(job)
             except Exception as exc:
-                await pending.put(('exception', exc))
-            finally:
-                await pending.put(('done', done_message))
-
-        tasks: list[asyncio.Task[None]] = []
-        try:
-            for level in levels:
-                for query_name in level:
-                    providers = ctx.dependencies.get(query_name, [])
-                    if not providers:
-                        input_contexts = [{}]
-                    else:
-                        input_contexts = _combine_provider_contexts(
-                            provider_names=providers,
-                            contexts_by_query=contexts_by_query,
-                        )
-
-                    if not input_contexts:
-                        continue
-
-                    for input_context in input_contexts:
-                        tasks.append(
-                            asyncio.create_task(run_query_for_context(query_name, input_context))
-                        )
-                        active_tasks += 1
-
-                while active_tasks > 0:
-                    msg_type, payload = await pending.get()
-                    if msg_type == 'done':
-                        active_tasks -= 1
-                        continue
-                    if msg_type == 'exception':
-                        raise payload
-                    if msg_type == 'error':
-                        yield payload
-                        continue
-
-                    node_name, out_context, merged = payload
-                    contexts_by_query[node_name].append(out_context)
-                    if node_name == program.main_query.alias:
-                        yield merged
-        finally:
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
-
-    async def _collect_cte(
-        self,
-        cte: CTE,
-        progress: bool,
-        yield_errors: bool,
-    ) -> list[dict]:
-        """Execute a CTE and collect all result rows."""
-        rows, _ = await self._collect_cte_with_errors(cte, progress, yield_errors)
-        return rows
-
-    async def _collect_cte_with_errors(
-        self,
-        cte: CTE,
-        progress: bool,
-        yield_errors: bool,
-    ) -> tuple[list[dict], list[dict]]:
-        """Execute a CTE and return rows and errors separately."""
-        segments = transpile_cte(cte)
-        max_depth = _get_effective_max_depth(cte.query)
-        crawler_name = cte.query.from_clause.crawler_name
-        rows: list[dict] = []
-        errors: list[dict] = []
-
-        engine = self._create_engine(crawler_name, cte.query.from_clause)
-        async for output in _iter_engine_rows(
-            engine.run(
-                expression=segments,
-                max_depth=max_depth,
-                progress=progress,
-                yield_errors=True,
-            ),
-            yield_errors=True,
-        ):
-            if output.get('__type__') == 'error':
-                errors.append(output)
+                await pending.put(exc)
             else:
-                rows.append(output)
+                await pending.put(None)
 
-        return rows, errors
+        while plan.is_active():
+            level = plan.get_ready()
+            jobs = (
+                job
+                for name in level
+                for job in _crawl_jobs(queries[name], dependencies[name], contexts)
+            )
+            count = self._concurrency
+            if not any(dependencies[name] for name in level):
+                count = min(count, len(level))
+            tasks = [asyncio.create_task(worker(jobs)) for _ in range(count)]
+            try:
+                remaining = len(tasks)
+                while remaining:
+                    item = await pending.get()
+                    if item is None:
+                        remaining -= 1
+                    elif isinstance(item, Exception):
+                        raise item
+                    else:
+                        yield item
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            plan.done(*level)
 
     async def execute_collect(
         self,
@@ -539,31 +352,6 @@ class WSQLExecutor:
 # --------------------------------------------------------------------
 #  Helper functions
 # --------------------------------------------------------------------
-
-
-async def _iter_engine_rows(
-    engine_outputs: AsyncGenerator[Any, None],
-    *,
-    yield_errors: bool,
-) -> AsyncGenerator[dict[str, Any], None]:
-    """Normalize wxpath engine output into plain row dictionaries.
-
-    Args:
-        engine_outputs: Async iterator from ``WXPathEngine.run``.
-        yield_errors: Whether to pass through error dictionaries.
-
-    Yields:
-        Normalized result rows and, when enabled, error dictionaries.
-    """
-    async for output in engine_outputs:
-        if isinstance(output, dict) and output.get('__type__') == 'error':
-            if yield_errors:
-                yield output
-            continue
-
-        row = row_to_dict(output)
-        if row is not None:
-            yield row
 
 
 def _collect_required_queries(
@@ -590,204 +378,57 @@ def _collect_required_queries(
     return required
 
 
+Context = dict[str, dict[str, Any]]
+CrawlJob = tuple[WSQLQuery, str | None, list[Context]]
+
+
 def _combine_provider_contexts(
-    provider_names: list[str],
-    contexts_by_query: dict[str, list[dict[str, dict]]],
-) -> list[dict[str, dict]]:
-    """Build compatible input contexts across multiple providers.
-
-    Args:
-        provider_names: Query aliases that must be present.
-        contexts_by_query: Materialized contexts keyed by provider alias.
-
-    Returns:
-        Compatible context combinations; empty when providers have no rows.
-    """
-    if not provider_names:
-        return [{}]
-
-    provider_contexts = [contexts_by_query.get(name, []) for name in provider_names]
-    if any(not values for values in provider_contexts):
-        return []
-
-    combinations = provider_contexts[0]
-    for next_contexts in provider_contexts[1:]:
-        merged_contexts: list[dict[str, dict]] = []
-        for left in combinations:
-            for right in next_contexts:
-                if _contexts_compatible(left, right):
-                    merged_contexts.append({**left, **right})
-        combinations = merged_contexts
-        if not combinations:
-            return []
-    return combinations
-
-
-def _contexts_compatible(left: dict[str, dict], right: dict[str, dict]) -> bool:
-    """Check whether two row contexts can be merged.
-
-    Args:
-        left: Left context map.
-        right: Right context map.
-
-    Returns:
-        ``True`` when shared aliases contain equal rows.
-    """
-    for key in set(left).intersection(right):
-        if left[key] != right[key]:
-            return False
-    return True
-
-
-def _merge_projected_columns(
-    row: dict,
-    query_name: str,
-    context: dict[str, dict],
-    cte_cols_by_query: dict[str, list[tuple[str, str, str]]],
-) -> dict:
-    """Merge CTE-referenced SELECT columns from context into output row.
-
-    Args:
-        row: Raw row produced by the query.
-        query_name: Alias of the query producing *row*.
-        context: Provider rows available for projection.
-        cte_cols_by_query: Query-to-CTE column projection metadata.
-
-    Returns:
-        Output row with projected CTE column aliases populated.
-    """
-    merged = dict(row)
-    for cte_field, alias, cte_name in cte_cols_by_query.get(query_name, []):
-        provider_row = context.get(cte_name)
-        if provider_row is not None:
-            merged[alias] = provider_row.get(cte_field)
-    return merged
-
-
-def _project_cte_context_values(
-    segments: list,
-    context: dict[str, dict],
-) -> None:
-    """Project all provider values into a URL template segment.
-
-    Args:
-        segments: Query segment pipeline (modified in place).
-        context: Provider rows keyed by query alias.
-    """
-    if not segments:
+    providers: list[str], contexts: dict[str, list[Context]]
+) -> Iterator[Context]:
+    """Combine branches only when they descend from the same source row."""
+    if not providers:
+        yield {}
         return
-    first_seg = segments[0]
-    # NOTE: Projection is only supported for UrlCrawlWithProjection
-    # TODO: Explore supporting other types of segments for projection
-    if not isinstance(first_seg, UrlCrawlWithProjection):
+    if len(providers) == 1:
+        yield from contexts[providers[0]]
         return
-    for proj in first_seg.projection_metadata.expected_projections:
-        if proj.cte_name in context:
-            first_seg.projection_metadata.projected_values[proj.key()] = context[proj.cte_name].get(
-                proj.cte_field
-            )
+    for left in _combine_provider_contexts(providers[:-1], contexts):
+        for right in contexts[providers[-1]]:
+            if all(left[key] is right[key] for key in left.keys() & right.keys()):
+                yield left | right
 
 
-def _project_cte_values(
-    segments: list,
-    parent_name: str,
-    root_row: dict,
-) -> None:
-    """Write CTE field values from *root_row* into the URL template.
-
-    Modifies ``segments[0]`` in place - callers must pass a deep copy.
-    """
-    if not segments:
-        return
-    first_seg = segments[0]
-    if isinstance(first_seg, UrlCrawlWithProjection):
-        for proj in first_seg.projection_metadata.expected_projections:
-            if proj.cte_name == parent_name:
-                first_seg.projection_metadata.projected_values[proj.key()] = root_row.get(
-                    proj.cte_field
-                )
+def _values(source: FromClause, context: Context) -> dict[str, Any]:
+    return {
+        ref.key(): context[ref.cte_name].get(ref.cte_field) for ref in source.expected_projections
+    }
 
 
-class ExecutionContext:
-    def __init__(self, program: WSQLProgram):
-        self.program = program
-        self.root_nodes: list[WSQLQuery] = []
-        self.root_node: WSQLQuery | None = None
-        self.root_node_name: str | None = None
-        self.root_node_id: int | None = None
-        self.dependencies: dict[str, list[str]] = {}
-        self.dependents: dict[str, list[str]] = {}
-        self.query_name_to_segments: dict[str, Segments] = {}
-        self.levels: list[list[str]] = []
+def _crawl_jobs(
+    query: WSQLQuery, providers: list[str], contexts: dict[str, list[Context]]
+) -> Iterator[CrawlJob]:
+    """Group equal template URLs within one query, keeping every contributing row."""
+    source = query.from_clause
+    while source.subquery:
+        source = source.subquery.from_clause
+    groups: dict[str, list[Context]] = defaultdict(list)
+    keys = [(join.cte_name, join.on_field.split('.')[1]) for join in query.joins]
+    for context in _combine_provider_contexts(providers, contexts):
+        if any(context[name].get(key) in (None, '', []) for name, key in keys):
+            continue
+        if not source.expected_projections:
+            yield query, None, [context]
+            continue
+        values = _values(source, context)
+        if any(value in (None, '', []) for value in values.values()):
+            continue
+        url = _CTE_REF_FROM_URL_RE.sub(
+            lambda match, row=values: str(row[f'{match[1]}.{match[2]}']), source.url
+        )
+        groups[url].append(context)
 
-    @property
-    def final_select_columns(self) -> list[str]:
-        return self.program.main_query.select
-
-    def _build_execution_context(self) -> None:
-        """Build an execution DAG for a WSQL program."""
-        self.dependencies, self.dependents = _build_dependencies(self.program)
-        self.root_nodes = list(_iter_root_nodes(self.program, self.dependencies))
-        if not self.root_nodes:
-            raise ValueError('No root nodes found in execution graph')
-
-        self.root_node = self.root_nodes[0]
-        self.root_node_name = self.root_node.alias
-        self.root_node_id = self.program.query_name_to_id[self.root_node_name]
-
-        for query in self.program.get_all_queries():
-            self.query_name_to_segments[query.alias] = _transpile_query(query)
-
-        self.levels = self.topological_sort_with_levels(self.dependents)
-
-    def topological_sort_with_levels(self, graph: dict[str, list[str]]) -> list[list[str]]:
-        """
-        Performs a topological sort on a DAG and groups nodes by level.
-
-        Args:
-            graph (dict): An adjacency list where keys are nodes and values are
-                        lists of their neighbors (nodes they point to).
-
-        Returns:
-            list: A list of lists, where each inner list contains nodes at the
-                same level of the topological order.
-        """
-        in_degree = defaultdict(int)
-        # Ensure all nodes are in the in_degree dictionary, even those with no incoming edges
-        for node in graph:
-            for neighbor in graph[node]:
-                in_degree[neighbor] += 1
-            # Also ensure source nodes (which may not be destinations of any edge) are present
-            if node not in in_degree:
-                in_degree[node] = 0
-
-        # Queue for nodes with zero in-degree (start of a level)
-        queue = deque([node for node in in_degree if in_degree[node] == 0])
-        levels = []
-
-        while queue:
-            # Process all nodes in the current level (nodes that can run in parallel)
-            current_level_nodes = []
-            for _ in range(len(queue)):
-                node = queue.popleft()
-                current_level_nodes.append(node)
-
-                # Decrement the in-degree of neighbors
-                for neighbor in graph.get(node, []):
-                    in_degree[neighbor] -= 1
-                    # If a neighbor's in-degree becomes zero, add it to the queue
-                    if in_degree[neighbor] == 0:
-                        queue.append(neighbor)
-
-            levels.append(current_level_nodes)
-
-        # Check for cycles
-        total_nodes = len(in_degree)
-        sorted_node_count = sum(len(level) for level in levels)
-        if sorted_node_count != total_nodes:
-            raise ValueError('Graph contains a cycle, topological sort is not possible.')
-
-        return levels
+    for url, inputs in groups.items():
+        yield query, url, inputs
 
 
 # --------------------------------------------------------------------
@@ -799,7 +440,7 @@ def wsql_execute(
     source: str | WSQLProgram,
     progress: bool = False,
     executor: WSQLExecutor | None = None,
-    yield_errors: bool = False,
+    yield_errors: bool | None = None,
 ) -> list[dict[str, Any]]:
     """Execute a WSQL query synchronously and return all results.
 
@@ -810,7 +451,7 @@ def wsql_execute(
         source: WSQL source string or pre-parsed ``WSQLProgram``.
         progress: Whether to show progress bar.
         executor: Optional pre-configured ``WSQLExecutor``.
-        yield_errors: Whether to include error dictionaries.
+        yield_errors: Override the configured executor error setting.
 
     Returns:
         List of result dictionaries.
@@ -823,10 +464,8 @@ def wsql_execute(
         >>> results[0]['title']
         'Example Domain'
     """
-    import asyncio
-
     if executor is None:
-        executor = WSQLExecutor(yield_errors=yield_errors)
+        executor = WSQLExecutor()
 
     previous_loop: asyncio.AbstractEventLoop | None
     try:

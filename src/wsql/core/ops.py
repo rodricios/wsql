@@ -1,29 +1,4 @@
-"""WSQL operators - SELECT extraction and JOIN semantics for the wxpath engine.
-
-Extends wxpath's operator registry with five handlers:
-
-    ``RowIterate``
-        Evaluates an anchor XPath against the current element and
-        yields one ``ProcessIntent`` per matched node (PER clause).
-
-    ``UrlFromXpath``
-        Evaluates an XPath to extract URLs, then yields a
-        ``CrawlIntent`` for each (FROM subquery pattern).
-
-    ``SelectExtract``
-        Evaluates ``(alias, xpath_expr)`` pairs and yields a
-        ``DataIntent`` dict.
-
-    ``MergeMap``
-        Like ``SelectExtract`` but merges pre-collected CTE row data
-        (JOIN semantics).
-
-    ``JoinSeed`` (``'wsql:join_seed'``)
-        Iterates over CTE results, templates URL per row, yields
-        ``CrawlIntent`` with ``MergeMap`` in next_segments.
-
-Registration happens at import time via wxpath's ``OPS_REGISTER``.
-"""
+"""Register WSQL extraction operators with wxpath."""
 
 from __future__ import annotations
 
@@ -34,45 +9,15 @@ from lxml import html
 from wxpath.core.dom import get_absolute_links_from_elem_and_xpath
 from wxpath.core.models import CrawlIntent, DataIntent, ProcessIntent
 from wxpath.core.ops import WxStr, _handle_xpath, register
-from wxpath.core.parser import Depth, Segments, String
+from wxpath.core.parser import Segments
 
 from wsql.core.models import (
-    CrawlIntentWithProjection,
     DataIntentWithProjection,
     RowIterate,
     SelectExtract,
-    UrlCrawlWithProjection,
     UrlFromXpath,
     XPathWithProjection,
 )
-
-
-# TODO: I'm preferring to register the function by Class object instead of string
-#       i.e. @register(UrlCrawlWithProjection)
-@register('url_projection', (String,))
-@register('url_projection', (String, Depth))
-def _handle_url_crawl_with_projection(
-    curr_elem: html.HtmlElement,
-    curr_segments: Segments,
-    curr_depth: int,
-    **kwargs,
-) -> Iterable[CrawlIntent]:
-    """Handle URL crawl with projection."""
-    url_crawl_node: UrlCrawlWithProjection = curr_segments[0]
-    if url_crawl_node.projection_metadata.projected_values:
-        url = url_crawl_node.args[0].value
-        for key, value in url_crawl_node.projection_metadata.projected_values.items():
-            if value.__class__.__name__ == 'TextNode':
-                value = value.value
-            else:
-                value = str(value)
-            url = url.replace(f'{{{key}}}', value)
-        url_crawl_node.args[0].value = url
-    yield CrawlIntentWithProjection(
-        url=url_crawl_node.args[0].value,
-        next_segments=curr_segments[1:],
-        projection_metadata=url_crawl_node.projection_metadata,
-    )
 
 
 @register(XPathWithProjection)

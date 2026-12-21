@@ -196,8 +196,8 @@ def test_executor_uses_default_crawler_name_when_query_omits_crawler() -> None:
     assert fake_crawler_cls.call_args.kwargs['stealth'] is True
 
 
-def test_executor_allows_engine_to_create_default_crawler_when_unspecified() -> None:
-    """Executor defers crawler creation to engine when no crawler defaults exist."""
+def test_executor_uses_http_crawler_when_unspecified() -> None:
+    """The implicit crawler is aiohttp."""
     executor = WSQLExecutor()
     engine = executor._create_engine()
 
@@ -387,7 +387,7 @@ async def test_multiple_ctes() -> None:
             FROM https://b.com
             DEPTH 1
         )
-        SELECT cte1.title, cte2.body
+        SELECT cte1.title
         FROM https://c.com
         DEPTH 1
         INNER JOIN cte1 ON cte1.title
@@ -405,9 +405,9 @@ async def test_multiple_ctes() -> None:
             cte1_runs += 1
             yield {'title': 'Title'}
         else:
-            # Main query (executed once per CTE1 row)
+            assert 'c.com' in str(expression)
             main_runs += 1
-            yield {'title': 'Title', 'body': 'Body'}
+            yield {}
 
     mock_engine = MockEngine()
     mock_engine.run = mock_run
@@ -444,14 +444,8 @@ async def test_multiple_comma_separated_ctes() -> None:
     run_order: list[str] = []
 
     async def mock_run(expression, max_depth, **kwargs):
-        # Classify by segment shape: CTE runs are UrlCrawl/UrlLiteral; main is JoinSeed.
-        # Main query segments contain JoinSeed and url_template example.com; CTE results
-        # in JoinSeed also contain URLs, so we distinguish by presence of JoinSeed.
         s = str(expression)
-        if 'JoinSeed' in s or 'join_seed' in s:
-            run_order.append('main')
-            yield {'name': 'Author A', 'title': 'Page Title'}
-        elif 'quotes.toscrape.com' in s and 'example.com' not in s:
+        if 'quotes.toscrape.com' in s:
             run_order.append('cte_a')
             yield {'url': 'https://quotes.toscrape.com/author/1', 'name': 'Author A'}
         elif 'grokipedia.com' in s:
@@ -622,7 +616,7 @@ async def test_multilevel_dag_pipeline_executes_sequential_dependencies() -> Non
         if 'quotes.toscrape.com' in template_url:
             yield {'url': 'https://quotes.toscrape.com/author/a', 'name': 'AuthorA'}
             yield {'url': 'https://quotes.toscrape.com/author/b', 'name': 'AuthorB'}
-        elif 'en.wikipedia.org/wiki/' in template_url:
+        elif template_url.startswith('https://en.wikipedia.org/wiki/'):
             assert first_seg is not None
             projected_values = first_seg.projection_metadata.projected_values
             author_name = next(iter(projected_values.values()), None)
@@ -743,7 +737,7 @@ async def test_branching_dag_pipeline_combines_parallel_dependencies() -> None:
 
 @pytest.mark.asyncio
 async def test_multiple_ctes_no_dependencies_simple_mode() -> None:
-    """Multiple CTEs with no JOIN: all CTEs run in parallel, then main query."""
+    """Unreferenced CTEs must not cause requests."""
     query = """
         WITH cte1 AS (
             SELECT //h1/text() AS t FROM https://site1.com DEPTH 1
@@ -777,8 +771,7 @@ async def test_multiple_ctes_no_dependencies_simple_mode() -> None:
     executor = _TestExecutorWithMockEngine(mock_engine)
     results = await executor.execute_collect(program)
 
-    # Main query ran; CTEs ran (order may vary)
-    assert 'main' in runs
+    assert runs == ['main']
     assert len(results) == 1
     assert results[0]['title'] == 'Main'
 
@@ -843,6 +836,20 @@ async def test_yield_errors_disabled() -> None:
 # --------------------------------------------------------------------
 #  Synchronous API
 # --------------------------------------------------------------------
+
+
+def test_wsql_execute_honors_executor_error_setting() -> None:
+    failure = {'__type__': 'error', 'reason': 'network_error'}
+
+    async def fail(*args, **kwargs):
+        yield failure
+
+    engine = MockEngine()
+    engine.run = fail
+    executor = _TestExecutorWithMockEngine(engine, yield_errors=True)
+    query = 'SELECT //title FROM https://example.com'
+    assert wsql_execute(query, executor=executor) == [failure]
+    assert wsql_execute(query, executor=executor, yield_errors=False) == []
 
 
 def test_wsql_execute_blocking() -> None:
@@ -1000,3 +1007,28 @@ async def test_executor_with_real_parser() -> None:
     assert len(results) == 1
     assert 'title' in results[0]
     assert 'body' in results[0]
+
+
+@pytest.mark.asyncio
+async def test_closing_stream_stops_producers_with_a_full_queue() -> None:
+    closed = asyncio.Event()
+    produced = 0
+
+    async def stream(*args, **kwargs):
+        nonlocal produced
+        try:
+            for value in range(1000):
+                produced += 1
+                yield {'value': value}
+        finally:
+            closed.set()
+
+    engine = MockEngine()
+    engine.run = stream
+    executor = _TestExecutorWithMockEngine(engine, concurrency=1)
+    rows = executor.execute('SELECT //h1 AS value FROM https://example.com')
+    assert await anext(rows) == {'value': 0}
+    await asyncio.sleep(0)
+    await asyncio.wait_for(rows.aclose(), timeout=2)
+    assert closed.is_set()
+    assert produced <= 3
