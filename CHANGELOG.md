@@ -25,6 +25,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Require `wxpath>=0.7.0` for `wx:paginate` / Playwright keyword passthrough.
 - `WSQLExecutor.execute()`, `execute_collect()`, and `wsql_execute()` always yield/return plain `dict` rows.
+- Validate `INNER JOIN name ON name.field` and CTE references before crawling.
+  Unsupported joins and predicates now raise an error.
+
+### Fixed
+
+- Resolve URL dependencies even without an explicit join and skip unused CTEs.
+- Share request limits across crawlers and bound workers and queued results.
+- Fetch each distinct templated URL once per query while preserving input rows.
+- Honor default HTTP settings and the configured error policy in `wsql_execute()`.
 
 ## [0.0.1] - 2026-07-07
 

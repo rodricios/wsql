@@ -111,8 +111,10 @@ for row in wsql_execute(query):
     print(row.get('author'), '->', row.get('wiki_text', '')[:80], '...')
 ```
 
-Each CTE row becomes one Wikipedia fetch. The JOIN is not a table join in the SQL sense;
-it is a **dependency-directed crawl**.
+If several quotes share an author, WSQL fetches that author's Wikipedia page
+once and keeps a result for each quote. The `ON` field must exist and have a
+value. See [dependencies and requests](docs/guide/language-design.md#dependencies-and-requests)
+for the supported JOIN syntax and crawl limits.
 
 ## Language overview
 

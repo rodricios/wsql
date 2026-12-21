@@ -361,7 +361,7 @@ def test_transpile_subquery_uses_url_query() -> None:
 
 
 def test_transpile_cte_uses_projection_url_crawl() -> None:
-    """CTE URL templates produce UrlCrawlWithProjection segments when transpiled."""
+    """URL templates retain their dependency fields on the wxpath URL segment."""
     source = """
     WITH authors AS (
         SELECT //h3/text() AS name

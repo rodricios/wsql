@@ -19,8 +19,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
-from wxpath.core.models import CrawlIntent, DataIntent
-from wxpath.core.parser import UrlCrawl, Xpath
+from wxpath.core.models import DataIntent
+from wxpath.core.parser import Xpath
 
 # --------------------------------------------------------------------
 #  Intermediate AST  -  produced by the recursive-descent parser
@@ -31,11 +31,6 @@ _CTE_REF_RE = re.compile(r'^([a-zA-Z_]\w*)\.([a-zA-Z_]\w*)$')
 
 _CTE_REF_FROM_URL_RE = re.compile(r'\{([a-zA-Z_]\w*)\.([a-zA-Z_]\w*)\}')
 """Pattern for detecting CTE field references in URL templates: ``{cte_name.field}``."""
-
-
-@dataclass
-class CrawlIntentWithProjection(CrawlIntent):
-    projection_metadata: ProjectionMetadata
 
 
 @dataclass
@@ -84,11 +79,6 @@ class ParentQueryFieldRef(NamedTuple):
 
 @dataclass
 class XPathWithProjection(Xpath):
-    projection_metadata: ProjectionMetadata = field(default_factory=ProjectionMetadata)
-
-
-@dataclass
-class UrlCrawlWithProjection(UrlCrawl):
     projection_metadata: ProjectionMetadata = field(default_factory=ProjectionMetadata)
 
 
@@ -155,9 +145,9 @@ class JoinClause:
     """A ``JOIN`` clause linking a CTE to the main query.
 
     Attributes:
-        join_type: Join kind - ``INNER``, ``LEFT``, ``RIGHT``, etc.
+        join_type: Only ``INNER`` is supported.
         cte_name: Identifier of the CTE being joined.
-        on_field: Fully-qualified reference for the join predicate
+        on_field: Required field on the provider row
             (e.g. ``author_bios.name``).
     """
 
@@ -181,6 +171,7 @@ class WSQLQuery:
     from_clause: FromClause
     joins: list[JoinClause] = field(default_factory=list)
     alias: str | None = None
+    id: int | None = None
 
 
 @dataclass

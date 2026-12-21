@@ -54,7 +54,6 @@ from wsql.core.models import (
     ParentQueryFieldRef,
     ProjectionMetadata,
     SelectColumn,
-    UrlCrawlWithProjection,
     WSQLProgram,
     WSQLQuery,
     XPathWithProjection,
@@ -81,157 +80,24 @@ class WSQLParser:
         from_clause   -> (url | '(' query ')')
                           (PER xpath | FOLLOW xpath | DEPTH int
                            | CLICK xpath | PAGES int | CRAWLER ident)*
-        join_clauses  -> (join_type JOIN ident (ON expr))*
-        join_type     -> INNER | LEFT | RIGHT | CROSS | FULL
+        join_clauses  -> (INNER JOIN ident ON ident.field)*
 
     Args:
         source: The raw WSQL source string.
     """
 
-    # Keywords that may delimit structural sections.
-    SECTION_KEYWORDS: frozenset[str] = frozenset(
-        {
-            'WITH',
-            'SELECT',
-            'FROM',
-            'AS',
-            'PER',
-            'FOLLOW',
-            'DEPTH',
-            'CLICK',
-            'PAGES',
-            'CRAWLER',
-            'INNER',
-            'LEFT',
-            'RIGHT',
-            'CROSS',
-            'FULL',
-            'JOIN',
-            'ON',
-        }
-    )
-
-    # Keywords that terminate a SELECT column expression.
-    _COL_STOP_KW: frozenset[str] = frozenset(
-        {
-            'AS',
-            'FROM',
-            'SELECT',
-            'INNER',
-            'LEFT',
-            'RIGHT',
-            'CROSS',
-            'FULL',
-            'JOIN',
-        }
-    )
-
-    # TODO: Restructure this to be more explicit about organizational relationship between
-    #       different types of keywords.
-    # Keywords that terminate a PER xpath expression.
-    _PER_STOP_KW: frozenset[str] = frozenset(
-        {
-            'FOLLOW',
-            'DEPTH',
-            'CLICK',
-            'PAGES',
-            'CRAWLER',
-            'INNER',
-            'LEFT',
-            'RIGHT',
-            'CROSS',
-            'FULL',
-            'JOIN',
-        }
-    )
-
-    # Keywords that terminate a FOLLOW xpath expression.
-    _FOLLOW_STOP_KW: frozenset[str] = frozenset(
-        {
-            'PER',
-            'DEPTH',
-            'CLICK',
-            'PAGES',
-            'CRAWLER',
-            'INNER',
-            'LEFT',
-            'RIGHT',
-            'CROSS',
-            'FULL',
-            'JOIN',
-        }
-    )
-
-    # Keywords that terminate a CLICK xpath expression.
-    _CLICK_STOP_KW: frozenset[str] = frozenset(
-        {
-            'PER',
-            'FOLLOW',
-            'DEPTH',
-            'PAGES',
-            'CRAWLER',
-            'INNER',
-            'LEFT',
-            'RIGHT',
-            'CROSS',
-            'FULL',
-            'JOIN',
-        }
-    )
-
-    # Keywords that terminate a FROM clause scan.
-    _FROM_STOP_KW: frozenset[str] = frozenset(
-        {
-            'PER',
-            'FOLLOW',
-            'DEPTH',
-            'CLICK',
-            'PAGES',
-            'CRAWLER',
-            'INNER',
-            'LEFT',
-            'RIGHT',
-            'CROSS',
-            'FULL',
-            'JOIN',
-        }
-    )
-
-    # Keywords that terminate an ON expression.
-    _ON_STOP_KW: frozenset[str] = frozenset(
-        {
-            'INNER',
-            'LEFT',
-            'RIGHT',
-            'CROSS',
-            'FULL',
-            'JOIN',
-        }
-    )
-
-    _CRAWLER_STOP_KW: frozenset[str] = frozenset(
-        {
-            'PER',
-            'FOLLOW',
-            'DEPTH',
-            'CLICK',
-            'PAGES',
-            'INNER',
-            'LEFT',
-            'RIGHT',
-            'CROSS',
-            'FULL',
-            'JOIN',
-        }
-    )
+    _JOIN_TYPES = ('INNER', 'LEFT', 'RIGHT', 'CROSS', 'FULL')
+    _ON_STOP_KW = frozenset((*_JOIN_TYPES, 'JOIN'))
+    _COL_STOP_KW = _ON_STOP_KW | {'AS', 'FROM', 'SELECT'}
+    _FROM_STOP_KW = _ON_STOP_KW | {'PER', 'FOLLOW', 'DEPTH', 'CLICK', 'PAGES', 'CRAWLER'}
+    _PER_STOP_KW = _FROM_STOP_KW - {'PER'}
+    _FOLLOW_STOP_KW = _FROM_STOP_KW - {'FOLLOW'}
+    _CLICK_STOP_KW = _FROM_STOP_KW - {'CLICK'}
 
     def __init__(self, source: str) -> None:
         self.src: str = source
         self.pos: int = 0
         self.end: int = len(source)
-        self.query_id_counter: int = 0
-        self.query_id_to_name: dict[int, str] = {}
-        self.query_name_to_id: dict[str, int] = {}
 
     # -- low-level helpers ------------------------------------------
 
@@ -435,30 +301,6 @@ class WSQLParser:
 
         return self.src[start : self.pos].strip()
 
-    def _extract_cte_dependencies(self, url: str) -> list[str]:
-        """Capture the CTE dependencies from a URL template.
-
-        Args:
-            url: The URL template string.
-
-        Returns:
-            A list of CTE names that the URL template depends on.
-
-        Example:
-            >>> url = 'https://example.com/{cte.field}'
-            >>> dependencies = _extract_cte_dependencies(url)
-            >>> dependencies
-            ['cte']
-        """
-        dependencies: list[str] = []
-        for m in _CTE_REF_FROM_URL_RE.finditer(url):
-            dependencies.append(m.group(1))
-        return dependencies
-
-    def _extract_cte_name_and_fields_from_string(self, string) -> list[tuple[str, str]]:
-        """Extract the CTE name and field from a URL template."""
-        return _CTE_REF_FROM_URL_RE.findall(string)
-
     # -- grammar rules ----------------------------------------------
 
     def parse(self) -> WSQLProgram:
@@ -471,67 +313,34 @@ class WSQLParser:
             SyntaxError: On any grammar violation.
         """
         ctes: list[CTE] = []
-        query_name_to_query: dict[str, WSQLQuery] = {}
-        query_id_to_query: dict[int, WSQLQuery] = {}
-
         if self._peek_keyword('WITH'):
             self._consume_keyword('WITH')
-            # Parse first CTE
-            name = self._consume_identifier()
-            self._consume_keyword('AS')
-            self._consume_char('(')
-            query = self._parse_query()
-            self._consume_char(')')
-            # NOTE: assign IDs
-            query.id = self.query_id_counter
-            self.query_id_to_name[self.query_id_counter] = name
-            self.query_name_to_id[name] = self.query_id_counter
-            self.query_id_counter += 1
-            query.alias = name
-            # TODO: remove CTE abstraction and just use WSQLQuery?
-            ctes.append(CTE(name=name, query=query))
-            query_name_to_query[name] = query
-            query_id_to_query[query.id] = query
-            # Parse additional comma-separated CTEs
-            while self._try_char(','):
+            while True:
                 name = self._consume_identifier()
                 self._consume_keyword('AS')
                 self._consume_char('(')
                 query = self._parse_query()
                 self._consume_char(')')
-                # NOTE: assign IDs
-                query.id = self.query_id_counter
-                self.query_id_to_name[self.query_id_counter] = name
-                self.query_name_to_id[name] = self.query_id_counter
-                self.query_id_counter += 1
                 query.alias = name
-                # TODO: remove CTE abstraction and just use WSQLQuery?
                 ctes.append(CTE(name=name, query=query))
-                query_name_to_query[name] = query
-                query_id_to_query[query.id] = query
+                if not self._try_char(','):
+                    break
 
         main_query = self._parse_query()
         main_query.alias = 'main'
-        # NOTE: assign IDs
-        main_query.id = self.query_id_counter
-        self.query_id_to_name[self.query_id_counter] = main_query.alias
-        self.query_name_to_id[main_query.alias] = self.query_id_counter
-        self.query_id_counter += 1
-        query_name_to_query['main'] = main_query
-        query_id_to_query[main_query.id] = main_query
-
         if not self._at_end():
             snippet = self.src[self.pos : self.pos + 40]
             raise SyntaxError(f"Unexpected trailing content at position {self.pos}: '{snippet}...'")
 
-        return WSQLProgram(
-            ctes=ctes,
-            main_query=main_query,
-            query_name_to_id=self.query_name_to_id,
-            query_id_to_name=self.query_id_to_name,
-            query_name_to_query=query_name_to_query,
-            query_id_to_query=query_id_to_query,
-        )
+        program = WSQLProgram(ctes=ctes, main_query=main_query)
+        _validate_references(program)
+        for index, query in enumerate([*(cte.query for cte in ctes), main_query]):
+            query.id = index
+            program.query_name_to_id[query.alias] = index
+            program.query_id_to_name[index] = query.alias
+            program.query_name_to_query[query.alias] = query
+            program.query_id_to_query[index] = query
+        return program
 
     def _parse_query(self) -> WSQLQuery:
         """Parse ``SELECT ... FROM ... [FOLLOW ...] [DEPTH ...] [JOIN ...]``."""
@@ -628,34 +437,20 @@ class WSQLParser:
         # Check for subquery: FROM (SELECT ...)
         url: str | None = None
         subquery: WSQLQuery | None = None
-        cte_dependencies: list[str] = []
-        projections: list[ParentQueryFieldRef] = []
-
-        if self.pos < self.end and self.src[self.pos] == '(':
-            # Peek ahead to see if this is (SELECT ...)
-            saved_pos = self.pos
-            self.pos += 1  # skip '('
-            self._skip_ws()
-            if self._peek_keyword('SELECT'):
-                # It's a subquery - parse the inner query
-                subquery = self._parse_query()
-                self._consume_char(')')
-                # Consume the alias for the subquery (i.e. "(SELECT ...) AS alias")
-                self._consume_keyword('AS')
-                subquery.alias = self._consume_identifier()
-                assert subquery.alias is not None, 'Subquery must have an alias'
-                cte_dependencies = subquery.from_clause.cte_dependencies
-                projections = subquery.from_clause.expected_projections
-            else:
-                # Not a subquery - restore position and parse as URL
-                self.pos = saved_pos
-                url = self._capture_url()
-                cte_dependencies = self._extract_cte_dependencies(url)
-                projections = self._extract_cte_name_and_fields_from_string(url)
+        if self._try_char('('):
+            subquery = self._parse_query()
+            self._consume_char(')')
+            self._consume_keyword('AS')
+            subquery.alias = self._consume_identifier()
+            if subquery.joins or any(col.is_cte_ref for col in subquery.select):
+                raise ValueError('Put JOIN and CTE columns in the outer SELECT')
+            projections = subquery.from_clause.expected_projections
         else:
             url = self._capture_url()
-            cte_dependencies = self._extract_cte_dependencies(url)
-            projections = self._extract_cte_name_and_fields_from_string(url)
+            literal = _CTE_REF_FROM_URL_RE.sub('', url)
+            if '{' in literal or '}' in literal:
+                raise ValueError(f'Invalid URL template: {url}')
+            projections = [ParentQueryFieldRef(*pair) for pair in _CTE_REF_FROM_URL_RE.findall(url)]
 
         per: str | None = None
         follow: str | None = None
@@ -706,10 +501,6 @@ class WSQLParser:
         if click_pages is not None and click_pages < 1:
             raise ValueError('PAGES must be at least 1')
 
-        expected_projections = [
-            ParentQueryFieldRef(cte_name=cte_name, cte_field=cte_field)
-            for cte_name, cte_field in projections
-        ]
         return FromClause(
             url=url,
             subquery=subquery,
@@ -719,48 +510,54 @@ class WSQLParser:
             click=click,
             click_pages=click_pages,
             crawler_name=crawler_name,
-            cte_dependencies=cte_dependencies,
-            expected_projections=expected_projections,
+            cte_dependencies=[ref.cte_name for ref in projections],
+            expected_projections=projections,
         )
 
     # -- JOIN clauses -----------------------------------------------
 
     def _parse_join_clauses(self) -> list[JoinClause]:
-        """Parse zero or more ``<type> JOIN <cte> [ON <expr>]`` clauses."""
-        joins: list[JoinClause] = []
-
-        while True:
-            join_type: str | None = None
-            for jt in ('INNER', 'LEFT', 'RIGHT', 'CROSS', 'FULL'):
-                if self._peek_keyword(jt):
-                    self._consume_keyword(jt)
-                    join_type = jt
-                    break
-
-            if join_type is None:
-                break
-
+        joins = []
+        while kind := self._peek_keyword(*self._JOIN_TYPES):
+            self._consume_keyword(kind)
             self._consume_keyword('JOIN')
-            cte_name = self._consume_identifier()
-
-            on_field = ''
-            if self._peek_keyword('ON'):
-                self._consume_keyword('ON')
-                on_field = self._capture_balanced(stop_keywords=self._ON_STOP_KW)
-
-            joins.append(JoinClause(join_type=join_type, cte_name=cte_name, on_field=on_field))
-
+            name = self._consume_identifier()
+            if not self._peek_keyword('ON'):
+                raise ValueError(f'{kind} JOIN {name} requires ON {name}.field')
+            self._consume_keyword('ON')
+            field = self._capture_balanced(stop_keywords=self._ON_STOP_KW)
+            joins.append(JoinClause(kind, name, field))
         return joins
+
+
+def _validate_references(program: WSQLProgram) -> None:
+    fields = {cte.name: {col.alias for col in cte.query.select} for cte in program.ctes}
+    if len(fields) != len(program.ctes) or 'main' in fields:
+        raise ValueError("CTE names must be unique and cannot be 'main'")
+    for query in program.get_all_queries():
+        providers = set(query.from_clause.cte_dependencies)
+        for join in query.joins:
+            name = join.cte_name
+            if join.join_type != 'INNER':
+                raise ValueError(f'{join.join_type} JOIN is unsupported. Use INNER JOIN.')
+            if name not in fields:
+                raise ValueError(f'Unknown JOIN CTE: {name}')
+            if join.on_field not in {f'{name}.{field}' for field in fields[name]}:
+                raise ValueError(f'Expected ON {name}.field, got ON {join.on_field}')
+            providers.add(name)
+        for ref in query.from_clause.expected_projections:
+            if ref.cte_field not in fields.get(ref.cte_name, ()):
+                raise ValueError(f'Unknown CTE field in URL template: {ref.key()}')
+        for col in query.select:
+            if col.is_cte_ref and (
+                col.cte_name not in providers or col.cte_field not in fields[col.cte_name]
+            ):
+                raise ValueError(f'Unresolved CTE column: {col.expr}')
 
 
 # --------------------------------------------------------------------
 #  Transpilation - WSQL AST  ->  wxpath Segments
 # --------------------------------------------------------------------
-
-
-def _web_columns(columns: list[SelectColumn]) -> list[tuple[str, str]]:
-    """Extract ``(alias, xpath_expr)`` pairs for web-evaluated columns."""
-    return [(col.alias, col.expr) for col in columns if not col.is_cte_ref]
 
 
 def _web_columns_to_map_xpath(columns: list[SelectColumn]) -> XPathWithProjection:
@@ -779,36 +576,12 @@ def _web_columns_to_map_xpath(columns: list[SelectColumn]) -> XPathWithProjectio
         else:
             web_entries.append((col.alias, col.expr))
 
-    if not web_entries:
-        template_string = '/map {}'
-    elif len(web_entries) == 1:
-        alias, expr = web_entries[0]
-        template_string = f"/map {{\n    '{alias}': {expr}\n}}"
-    else:
-        template_string = '/map {\n'
-        for alias, expr in web_entries[:-1]:
-            template_string += f"    '{alias}': {expr},\n"
-        last_alias, last_expr = web_entries[-1]
-        template_string += f"    '{last_alias}': {last_expr}\n"
-        template_string += '}'
-
+    entries = ',\n'.join(f"    '{alias}': {expr}" for alias, expr in web_entries)
+    template_string = f'/map {{\n{entries}\n}}' if entries else '/map {}'
     return XPathWithProjection(
         value=template_string,
         projection_metadata=ProjectionMetadata(expected_projections=expected_projections),
     )
-
-
-def _cte_columns(columns: list[SelectColumn]) -> list[tuple[str, str]]:
-    """Extract ``(cte_field, alias)`` pairs for CTE-sourced columns."""
-    return [(col.cte_field, col.alias) for col in columns if col.is_cte_ref]
-
-
-def _columns_to_map_xpath(columns: list[tuple[str, str]]) -> Xpath:
-    """Build ``/map { 'alias': expr, ... }`` Xpath from ``(alias, expr)`` pairs."""
-    if not columns:
-        return Xpath('/map {}')
-    lines = [f"    '{alias}': {expr}" for alias, expr in columns]
-    return Xpath('/map {\n' + ',\n'.join(lines) + '\n}')
 
 
 def _transpile_query(query: WSQLQuery, is_subquery: bool = False) -> Segments:
@@ -819,30 +592,19 @@ def _transpile_query(query: WSQLQuery, is_subquery: bool = False) -> Segments:
     if fc.subquery:
         segments.extend(_transpile_query(fc.subquery, is_subquery=True))
     else:
-        if fc.expected_projections:
-            # NOTE: renaming so that it doesn't conflict with the wxpath.core.parser.UrlCrawl
-            #       when dispatching via get_operator
-            # TODO: remove this once we have a better way to dispatch
-            url_crawl_node = UrlCrawlWithProjection(
-                'url_projection',
-                [String(fc.url)],
-                projection_metadata=ProjectionMetadata(
-                    expected_projections=fc.expected_projections,
-                    parent_query_name=query.alias,
-                    parent_query_id=query.id,
-                ),
-            )
-        else:
-            url_crawl_node = UrlLiteral('url', [String(fc.url)])
-
+        args = [String(fc.url)]
         if fc.follow:
-            url_crawl_node.__class__ = UrlCrawl
-            url_crawl_node.args.append(Xpath(fc.follow))
+            args.append(Xpath(fc.follow))
         if fc.depth:
-            # NOTE: Should this be UrlCrawl or UrlLiteral?
-            # url_crawl_node.__class__ = UrlCrawl
-            url_crawl_node.args.append(Depth(fc.depth))
-        segments.append(url_crawl_node)
+            args.append(Depth(fc.depth))
+        node = UrlCrawl('url', args) if fc.follow else UrlLiteral('url', args)
+        if fc.expected_projections:
+            node.projection_metadata = ProjectionMetadata(
+                expected_projections=fc.expected_projections,
+                parent_query_name=query.alias,
+                parent_query_id=query.id,
+            )
+        segments.append(node)
 
     # INVARIANT: If this is a subquery, we the column count == 1
     #            and the column select expression is a xpath expression
@@ -891,6 +653,7 @@ def parse(source: str) -> WSQLProgram:
 
     Raises:
         SyntaxError: On any grammar violation in the source.
+        ValueError: On unsupported joins or unresolved CTE references.
     """
     parser = WSQLParser(source)
     return parser.parse()
@@ -964,18 +727,11 @@ def _build_dependencies(
         if consumer not in dependents[provider]:
             dependents[provider].append(consumer)
 
-    # FROM clause URL-template dependencies
-    for dep in program.main_query.from_clause.cte_dependencies:
-        _add_dep(program.main_query.alias, dep)
-
-    # JOIN clause dependencies
-    for join in program.main_query.joins:
-        _add_dep(program.main_query.alias, join.cte_name)
-
-    # CTE FROM clause dependencies
-    for cte in program.ctes:
-        for dep in cte.query.from_clause.cte_dependencies:
-            _add_dep(cte.query.alias, dep)
+    for query in program.get_all_queries():
+        for dep in query.from_clause.cte_dependencies:
+            _add_dep(query.alias, dep)
+        for join in query.joins:
+            _add_dep(query.alias, join.cte_name)
 
     return dependencies, dependents
 
